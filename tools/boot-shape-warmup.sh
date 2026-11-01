@@ -12,7 +12,7 @@
 # Request concurrency does NOT enter this key at all, so the empirically live
 # BLOCK keys {8, 16, 32, 64, 128, 256} are reached only through exact
 # scheduled-token counts s with next_pow2(s+6) = B — never through chat-batch
-# concurrency (all our chat prompts land BLOCK 256), and the longchunk tail
+# concurrency (the chat prompts measured here land BLOCK 256), and the longchunk tail
 # does not help either (~1342 tokens -> BLOCK 256, not a low bucket).
 #
 # Three mechanisms:

@@ -16,7 +16,7 @@ tags:
 ViT + Aligner vision; per-request image count bounded by the engine flag,
 not the model) tensor-parallel across three
 DGX Sparks (GB10) on a CX-7 RoCE triangle, with DSpark k=5 speculative
-decoding and a ported sequence-parallel prefill path. As far as we can
+decoding and a ported sequence-parallel prefill path. As far as can be
 find this is the **first TP=3 serving of this checkpoint with the vision
 tower live**. Warm numbers: **~99 tok/s** single-stream on code-class
 streams, **~1K tok/s aggregate at the 32-stream cap**, a **~4.1M-token
@@ -65,7 +65,7 @@ gmu 0.80 (tenant-free) · 1M context. Every axis carries a measured verdict or a
 blocker (`docs/FIXLOG.md`).
 
 The recipe is checkpoint-agnostic within the Vision-Exp family: serve
-the official release, or an abliteration derivative of it — our
+the official release, or an abliteration derivative of it — the
 validation ran on one such derivative (a rank-1 refusal-direction
 projection build; pick your weights with your eyes open, and re-run the
 refusal/sanity probe on whichever you choose).
@@ -241,7 +241,7 @@ headroom deliberately; every gmu step in the FIXLOG records what it buys.
 Contexts beyond ~950K exercised (1M is configured and pool-proven);
 multi-hour sustained soaks; TP sizes other than 3; re-quants of the
 checkpoint; the official-vs-derivative refusal delta on any build but
-the one we probed (re-run the refusal/sanity probe on your weights);
+the one probed here (re-run the refusal/sanity probe on your weights);
 non-English OCR-class vision workloads beyond the synthetic color
 fences.
 
@@ -365,14 +365,20 @@ Around that close, the posture hardened on three more axes:
   this profile reserves for it; the pinned upstream launcher ships
   none — with no gate wired, the key is simply unread). The on-demand
   tool below is the reference implementation, run with the idle-gate
-  discipline in mind:
+  discipline in mind: it sends the same payload twice, checks that BOTH
+  calls answered 200 with content, and reports the warm/cold
+  time-to-first-token ratio (a `curl -s ... >/dev/null` loop cannot do
+  this — it exits 0 on a 500, so it would report a healthy replay for
+  an engine that answered every call with an error):
 
 ```sh
 # on demand — replay each client's stable prefix once, watched:
 python3 tools/prefix-replay.py --lane http://127.0.0.1:8000 \
   --model ds4flash-vision --payload prefixes/client-a.json
-# expected: PREFIX REPLAY PASS — both calls answered 200 with content,
-# and the warm call did not regress
+# expected: one cold/warm pair per payload, each carrying the ratio
+#   (e.g. "cold ttft=1.200s warm ttft=0.400s ratio=0.33x"), then
+#   PREFIX REPLAY PASS — every replay answered 200 with content,
+#   and the warm call did not regress
 ```
 
 One belt beyond the boxes: if clients sit behind a streaming proxy,
@@ -475,7 +481,7 @@ records what each rule cost to learn.
   on a cron-style schedule. Never restart the lane casually: the boot
   wipes the prefix cache for every client at once.
 - **Exercise your real depth before trusting it.** Recall here is
-  verified to ~950K (instructed, word-exact); the pool math holds ~3.8
+  verified to ~950K (instructed, word-exact); the pool math holds ~3.9
   full windows. If you serve near the envelope, run the ~950K probe
   yourself — it is one command and ~15 min.
 - **Thinking mode** defaults high on this family's reasoning parser:
@@ -519,7 +525,59 @@ records what each rule cost to learn.
 Net: three boxes buy **native vision at TP=3 with 32-way aggregate
 headroom, ~3.9 full-1M sessions, and verified ~950K recall**. Prefill
 remains the frontier — nobody's 3-box V4.0 prefill matches the best
-patched V4.1 lanes, and neither does ours.
+patched V4.1 lanes, and neither does this recipe.
+
+### The upstream Spark recipe for this model (the community reference)
+
+The public Spark serving project `eugr/spark-vllm-docker` has grown a YAML
+recipe system — `recipes/<model>.yaml`, `recipes/{3,4,8}x-spark-cluster/`,
+`run-recipe.py`, `autodiscover.sh`, `cluster_topology.py` — and it includes
+`recipes/deepseek-v4-flash-vision-exp.yaml`, a recipe for **the same
+checkpoint**. It is the closest public counterpart to this recipe and the
+reference to read alongside it: a reference, not an endorsement, of either.
+
+Two things are true at once, and both matter. The upstream recipe already
+covers the same ground — same checkpoint, same platform, the same engine
+(vLLM), and a `--tp N` override so it can be run at 3 boxes. And it
+runs on **a different image**: its container is `vllm-node-b12x`, built from
+that project's own `eugr/spark-vllm-b12x` image with the B12X serving stack,
+whereas this recipe pins the `ghcr.io/anemll/dspark-vllm-gx10` image and
+the DSpark stack. The differences below are measured from the upstream YAML
+itself.
+
+| knob | upstream `recipes/deepseek-v4-flash-vision-exp.yaml` | this recipe |
+|---|---|---|
+| checkpoint | `deepseek-ai/DeepSeek-V4-Flash-Vision-Exp` | the same |
+| container / image | `vllm-node-b12x`, built with `--exp-b12x` | the pinned `ghcr.io/anemll/dspark-vllm-gx10` image (DSpark stack) |
+| topology | dual-Spark (`cluster_only: true`) | 3× Spark |
+| `tensor_parallel` | 2 (the YAML default; `--tp 3` overrides it) | 3 |
+| `gpu_memory_utilization` | 0.8 | 0.80 tenant-free (0.78 with tenants beside the ranks) |
+| `max_model_len` | `auto` | 1,048,576 (pinned) |
+| `block_size` | 256 | not set — the image's own default |
+| `max_num_seqs` | 8 | 32 |
+| `max_num_batched_tokens` | 8192 | 8192 (the same) |
+| `max_cudagraph_capture_size` | 48 | 192 (= 32 × (k+1), with k=5) |
+| `num_speculative_tokens` | 6 (`method: dspark`) | 5 — the trained block is exactly 5 (k=6 collapses acceptance) |
+| `kv_cache_dtype` | `fp8` | the image default `nvfp4_ds_mla` (fp8 was measured and rejected — rung 10) |
+| KV-cache bytes | not pinned | not pinned |
+| load format | `--load-format b12x` | image-native (no load-format override) |
+| backends | `--moe-backend b12x --linear-backend b12x --attention-backend B12X` | the image's own DSpark backend stack |
+| executor | the B12X serving stack in the B12X container | the image's own DSpark executor |
+
+So the upstream recipe is not a partial substitute and this one is not a
+first-of-its-kind: the upstream YAML is the reference for *its* configuration,
+and this profile is the reference for *this* one. What this recipe adds on
+top of the upstream shape is the three-box TP=3 profile with a pinned 1M
+window, the 32-sequence aggregate, the trained k=5 block, the capture
+ladder, the admission and warm-prefix tooling, and the measured numbers
+above. Where the two disagree, read both — the upstream YAML is not
+claiming this recipe's shape, and this profile does not claim the B12X
+stack.
+
+Note also that the upstream `recipes/3x-spark-cluster/` family does **not**
+carry this checkpoint: it ships a DeepSeek V4.1 Flash and a Qwen3.5 recipe
+at 3 nodes, so the vision model is served from the single-recipe file
+above, at its dual-Spark default.
 
 ## Hardware / network this was proven on
 
@@ -740,7 +798,7 @@ Full detail per rung in `docs/FIXLOG.md`.
   judged by a marker echo plus structural checks
 - `config/coupling-manifest.json` — which pinned upstream carries which
   profile variable, and which variables this recipe owns itself
-- `docs/FIXLOG.md` — 49 rungs, five ladders, including the retractions
+- `docs/FIXLOG.md` — 50 rungs, five ladders, including the retractions
 - `docs/VALIDATION.md` — the executable gate battery + the measurement
   methodology behind it
 - `LICENSE` — MIT (upstream licenses apply to upstream-derived code)
@@ -766,7 +824,7 @@ Full detail per rung in `docs/FIXLOG.md`.
   becomes redundant — its anchor refuses loudly on a diverged tree, so
   check its `--status` after any re-pin.
 - **Multi-hour soak**: community reports on this image family include
-  garble-class issues under sustained spec-decode load; our batteries
+  garble-class issues under sustained spec-decode load; the batteries
   and shorter soaks are clean, sustained windows are unproven — run one
   before trusting any lane of this class unattended.
 - **CSF/compressed-scales packing** of this checkpoint when a public
@@ -782,6 +840,12 @@ Full detail per rung in `docs/FIXLOG.md`.
 - **Anemll** — the `dspark-vllm-gx10` runtime: the DSpark spec-decode
   stack and the working multimodal serving class that makes vision at
   TP>1 possible at all.
+- **[eugr/spark-vllm-docker](https://github.com/eugr/spark-vllm-docker)** (MIT)
+  — the public Spark serving project whose YAML recipe system carries a
+  recipe for this same checkpoint
+  (`recipes/deepseek-v4-flash-vision-exp.yaml`), on its own B12X image and
+  container. It is the community reference for the same model on the same
+  platform; the differences are tabulated above.
 - **MiaAI-Lab** — [the 2-Spark DSpark vision recipe
   line](https://github.com/MiaAI-Lab/DeepSeek-v4-Flash-DSpark-2x-DGX-Spark)
   whose env shape and boot machinery (including the warmup script this
@@ -798,7 +862,7 @@ Full detail per rung in `docs/FIXLOG.md`.
 - The companion text-only V4-Flash TP=3 recipe (same authors) — carried
   rules: the MNBT two-truths, the capture cliff, the boot-hygiene set.
 
-Ours: the vision-at-TP=3 composition itself; the SP-prefill port onto
+This recipe adds: the vision-at-TP=3 composition itself; the SP-prefill port onto
 the V4.0-vision tree (stages 1–3, the documented stage-4 variant, and
 the plain-ints/aux-stream engineering constraints); the instructed-recall
 instrument and the re-adjudication methodology; the cold/warm,
