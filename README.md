@@ -162,8 +162,9 @@ recovery re-runs the upstream launcher, which re-applies the patches.)
 hf download deepseek-ai/DeepSeek-V4-Flash-Vision-Exp \
   --revision 86f746b36186f0e567729a5c06a8c918caba82a9 \
   --local-dir /home/YOURUSER/models/deepseek-v4-flash-vision-exp
-# (serving an abliteration derivative instead? stage that repo/revision and
-#  keep any runtime-abliteration flag at 0 — the weights are already ablated)
+# (serving an abliteration derivative instead? stage that repo/revision —
+#  or splice it from this checkpoint, see "Two checkpoints?" below — and keep
+#  any runtime-abliteration flag at 0: the weights are already ablated)
 ```
 
 2. Stage the [upstream 2-Spark DSpark recipe
@@ -191,6 +192,64 @@ BATTERY_LANE=http://127.0.0.1:8000 BATTERY_RERANK=... BATTERY_EMBED=... python3 
 Validated over a three-day bring-up + tuning campaign; every headline
 number below was measured on this hardware and this image, under the
 labeling discipline of `docs/VALIDATION.md`.
+
+## Two checkpoints? Splice the second, don't download it
+
+The recipe is checkpoint-agnostic, and an abliteration derivative of this
+checkpoint is the official release with an edit in a small set of tensors.
+The edit still touches many shard *files*, so downloading the derivative
+pulls each of those files a second time. For the derivative the validation
+ran on, the published manifests say **22 of the 48 shards are
+byte-identical** to the official release and **26 differ**, and the build's
+own published metadata lists the edit as **26 tensors** — the attention
+output projection on 26 layers, under 1 GiB in all.
+`tools/splice-delta.py` builds it from the official checkpoint that step 1
+of the quick start already staged:
+
+```sh
+# the build is gated: request access on its hub page first, then log in
+hf auth login
+python3 tools/splice-delta.py \
+    --base-dir /home/YOURUSER/models/deepseek-v4-flash-vision-exp \
+    --manifest tools/abliterated-delta-keys-vision.json \
+    --token-file ~/.cache/huggingface/token
+# -> a sibling directory, deepseek-v4-flash-vision-exp-keys-vision-ablit:
+#    all 48 shards and the four metadata files bit-for-bit the publisher's
+#    build, plus _SPLICE_SOURCE.json — the checkpoint, not a clone of the
+#    repository: any other published file is absent
+```
+
+- it fetches **only the edited tensors' byte ranges** — and each differing
+  shard's small header — from the publisher (under 1 GiB — not the ~87 GiB
+  of whole shards that contain them),
+- **verifies every rebuilt shard against the publisher's published
+  SHA-256** and deletes any mismatch, so a wrong or incomplete tensor list
+  fails closed instead of producing a checkpoint that silently differs
+  from the publisher's,
+- **hash-checks, then hard-links, the 22 identical shards** from the
+  official checkpoint (zero extra bytes), and copies the four metadata
+  files once they match the publisher's,
+- refuses to compare a **masked digest** (what the hub shows an anonymous
+  reader for a gated file) or a shard with no published SHA-256, and takes
+  the official checkpoint's directory — or any directory inside it — only
+  as the source, never as the destination. It hosts no weight bytes of its
+  own, and the token goes to the hub alone — never to the CDN a download
+  redirects to.
+
+Against a second full copy: about 70 GiB less disk, and under 1 GiB
+fetched instead of ~87 GiB. **Proven on two of the 26 differing shards**:
+each was rebuilt from the official shard and matched the publisher's
+published SHA-256 bit for bit. The other 24 carry the same single-tensor
+edit according to the build's published metadata and a byte sample; on
+them the tool's own check is the full splice itself, which deletes any
+shard that does not verify. The full run — all 26 rebuilds, the 22 links
+and the metadata check — has not yet been run end to end on this pair; the
+desk test (`python3 tools/test_splice_delta.py` — synthetic shards, no
+network) is what exercises those steps, in twelve properties. Serve the
+result exactly as the quick start describes: any runtime-abliteration flag
+stays at 0.
+The build is the gated hub repository credited below; its page carries the
+responsible-use terms agreed to at access request.
 
 ## The numbers (measured, labeled, rounded)
 
@@ -796,6 +855,15 @@ Full detail per rung in `docs/FIXLOG.md`.
   correctness check: an exact-token prompt built from the engine's own
   token IDs, the engine's own prompt-token count asserted, and the answer
   judged by a marker echo plus structural checks
+- `tools/splice-delta.py` — builds an abliteration derivative from the
+  official checkpoint plus only the edited tensors (HTTP range fetches from
+  the publisher; every rebuilt shard verified against the publisher's
+  published SHA-256; identical shards hash-checked, then hard-linked; a
+  masked digest or an unverifiable shard is refused)
+- `tools/abliterated-delta-keys-vision.json` — the tensor manifest for the
+  gated derivative the validation ran on
+- `tools/test_splice_delta.py` — the splice tool's desk test (synthetic
+  shards, no network)
 - `config/coupling-manifest.json` — which pinned upstream carries which
   profile variable, and which variables this recipe owns itself
 - `docs/FIXLOG.md` — 50 rungs, five ladders, including the retractions
@@ -855,6 +923,9 @@ Full detail per rung in `docs/FIXLOG.md`.
   recipe](https://github.com/tonyd2wild/DeepSeek-v4-Flash-Vision-Exp-DSpark-1M-NVFP4-KV-2x-DGX-Spark)
   the recipe is benchmarked against, and the origin of the capture = seqs × (k+1)
   sizing rule this recipe states for its own shape.
+- **drowzeys** — the [abliteration derivative](https://huggingface.co/drowzeys/keys-DeepSeekV4Flash-Vision-EXP-ablit)
+  the validation ran on (a gated hub repository): weights input only, and
+  the published edit list the splice manifest restates.
 - **christopher_owen** — the [V4.1 TP=3 reference
   thread](https://forums.developer.nvidia.com/t/new-deepseek-4-1-flash-recipe/384438):
   the prefill-SP patch-series semantics this applier adapts, and the
