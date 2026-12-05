@@ -17,7 +17,7 @@ ViT + Aligner vision; per-request image count bounded by the engine flag,
 not the model) tensor-parallel across three
 DGX Sparks (GB10) on a CX-7 RoCE triangle, with DSpark k=5 speculative
 decoding and a ported sequence-parallel prefill path. As far as can be
-find this is the **first TP=3 serving of this checkpoint with the vision
+found, this is the **first TP=3 serving of this checkpoint with the vision
 tower live**. Warm numbers: **~99 tok/s** single-stream on code-class
 streams, **~1K tok/s aggregate at the 32-stream cap**, a **~4.1M-token
 KV pool ≈ 3.9 simultaneous full-1M-context sessions**, instructed-recall
@@ -152,9 +152,12 @@ run by hand, in order.
 
 **`tools/engine-heartbeat-watchdog.sh` is a RECOVERY tool, not a bring-up
 orchestrator.** It watches a serving lane and restarts it when that lane
-wedges. It does not create a lane, stage a checkpoint or launch a first
-boot — running it before you have a lane does nothing for you. (Its
-recovery re-runs the upstream launcher, which re-applies the patches.)
+wedges. With no engine container to watch it idles, and stays quiet: one
+note when it goes idle, then one every 20 minutes at the default poll,
+while its state file keeps ticking. It does not create a lane, stage a
+checkpoint or launch a first boot — running it before you have a lane
+does nothing for you. (Its recovery re-runs the upstream launcher, which
+re-applies the patches.)
 
 1. Stage the checkpoint on **all three** boxes (identical path):
 
@@ -214,7 +217,7 @@ python3 tools/splice-delta.py \
     --manifest tools/abliterated-delta-keys-vision.json \
     --token-file ~/.cache/huggingface/token
 # -> a sibling directory, deepseek-v4-flash-vision-exp-keys-vision-ablit:
-#    all 48 shards and the four metadata files bit-for-bit the publisher's
+#    all 48 shards and the five metadata files bit-for-bit the publisher's
 #    build, plus _SPLICE_SOURCE.json — the checkpoint, not a clone of the
 #    repository: any other published file is absent
 ```
@@ -226,15 +229,18 @@ python3 tools/splice-delta.py \
   SHA-256** and deletes any mismatch, so a wrong or incomplete tensor list
   fails closed instead of producing a checkpoint that silently differs
   from the publisher's,
-- **hash-checks, then hard-links, the 22 identical shards** from the
-  official checkpoint (zero extra bytes), and copies the four metadata
-  files once they match the publisher's,
+- **checks the metadata files against the publisher's listing before it
+  rebuilds anything** — a base copy that is not the build's own file stops
+  the run with nothing written — then **hash-checks, then hard-links, the
+  22 identical shards** from the official checkpoint (zero extra bytes)
+  and copies those files (`generation_config.json` included),
 - refuses to compare a **masked digest** (what the hub shows an anonymous
   reader for a gated file) or a shard with no published SHA-256, and takes
   the official checkpoint's directory — or any directory inside it — only
   as the source, never as the destination. It hosts no weight bytes of its
   own, and the token goes to the hub alone — never to the CDN a download
-  redirects to.
+  redirects to, and never to a listing's next-page link that leaves the
+  hub.
 
 Against a second full copy: about 70 GiB less disk, and under 1 GiB
 fetched instead of ~87 GiB. **Proven on two of the 26 differing shards**:
@@ -245,9 +251,12 @@ them the tool's own check is the full splice itself, which deletes any
 shard that does not verify. The full run — all 26 rebuilds, the 22 links
 and the metadata check — has not yet been run end to end on this pair; the
 desk test (`python3 tools/test_splice_delta.py` — synthetic shards, no
-network) is what exercises those steps, in twelve properties. Serve the
-result exactly as the quick start describes: any runtime-abliteration flag
-stays at 0.
+network) is what exercises those steps, in eighteen properties, on Python
+3.8, 3.9, 3.13 and 3.14. Serve the result exactly as the quick start
+describes — any runtime-abliteration flag stays at 0 — and keep the
+official directory: the encoder file (`DSPARK_ENCODING_FILE`) comes from
+the official release's `encoding/`, not from the splice, and the
+identical shards are links into it.
 The build is the gated hub repository credited below; its page carries the
 responsible-use terms agreed to at access request.
 
@@ -844,7 +853,9 @@ Full detail per rung in `docs/FIXLOG.md`.
   sustained), and the recovery path captures py-spy stacks before
   teardown (the root-cause instrument) — all unattended (the wedge-recovery
   ladder is in `docs/FIXLOG.md`; the spin-prefill detector and the py-spy
-  wedge-stack capture have no published rung);
+  wedge-stack capture have no published rung); quiet while the engine's
+  container is absent — one idle note on entry, then one every 20 minutes
+  at the default poll, no line per poll, its state file still ticking;
   the default engine port is :8000 (the recipe's serving port). It reaches
   its serving boxes over ssh, and it is a **RECOVERY tool** — it restarts a
   wedged lane; it does not bring one up
@@ -856,14 +867,15 @@ Full detail per rung in `docs/FIXLOG.md`.
   token IDs, the engine's own prompt-token count asserted, and the answer
   judged by a marker echo plus structural checks
 - `tools/splice-delta.py` — builds an abliteration derivative from the
-  official checkpoint plus only the edited tensors (HTTP range fetches from
-  the publisher; every rebuilt shard verified against the publisher's
-  published SHA-256; identical shards hash-checked, then hard-linked; a
-  masked digest or an unverifiable shard is refused)
+  official checkpoint plus only the edited tensors (the metadata files
+  checked against the publisher's listing before any rebuild; HTTP range
+  fetches from the publisher; every rebuilt shard verified against the
+  publisher's published SHA-256; identical shards hash-checked, then
+  hard-linked; a masked digest or an unverifiable shard is refused)
 - `tools/abliterated-delta-keys-vision.json` — the tensor manifest for the
   gated derivative the validation ran on
 - `tools/test_splice_delta.py` — the splice tool's desk test (synthetic
-  shards, no network)
+  shards, no network; eighteen properties)
 - `config/coupling-manifest.json` — which pinned upstream carries which
   profile variable, and which variables this recipe owns itself
 - `docs/FIXLOG.md` — 50 rungs, five ladders, including the retractions

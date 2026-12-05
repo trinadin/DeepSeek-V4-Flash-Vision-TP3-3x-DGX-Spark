@@ -14,8 +14,13 @@ publisher's published SHA-256, and (by default) hash-checks the base's shards
 that will be hard-linked against the base's own published manifest — so a
 damaged or mixed-revision local base is refused, not linked. An incomplete or
 wrong tensor list fails closed: the output never silently diverges from the
-publisher's build. How many shards differ and how large the edit is for the
-build shipped here is stated in the manifest's "note".
+publisher's build. The metadata files are the cheap check, so they come
+first: each one the splice will copy is checked against the build's published
+digest, and a copy that is not the build's own file stops the run before a
+single shard is rebuilt (a file the listing carries no digest for is copied,
+with a note). How many shards
+differ and how large the edit is for the build shipped here is stated in the
+manifest's "note".
 
 WHAT IT DOES NOT DO. It does not boot, start, stop or switch anything, and it
 never writes into the base checkpoint directory. The output is a sibling
@@ -33,14 +38,17 @@ USAGE
 REQUIREMENTS. Python 3.8+ (standard library only), network access to the
 model hub, and free disk for the rebuilt shards. Base and build must share
 the safetensors layout (same tensor names, shapes, dtypes and data offsets)
-— the tool asserts this per shard before writing anything.
+— the tool asserts this per shard before writing anything. A base staged
+in the hub's cache works as well: its identical shards are hard-linked by the
+files they point to, not by their symlinks.
 
 GATED BUILDS. The hub shows anonymous readers a masked SHA-256 column for a
 gated repository and refuses its byte ranges. A masked digest is never
 compared: the tool stops and asks for a token. Pass the file the hub's own
 CLI writes at login (`hf auth login`) with --token-file, or set HF_TOKEN.
 The token is sent to huggingface.co only — never to the CDN a download
-redirects to.
+redirects to, and never to a listing's next-page link that leaves the hub
+(the link is not followed at all).
 
 EXIT CODES. 0 success; 2 on a detected validation failure (a failed shard is
 deleted before exit). An unexpected filesystem/hub exception may exit 1 with a
@@ -65,6 +73,10 @@ from pathlib import Path
 UA = {"User-Agent": "splice-delta/1.0 (partial checkpoint assembly)"}
 METADATA = ("config.json", "model.safetensors.index.json", "tokenizer.json",
             "tokenizer_config.json")
+# copied as well when the build publishes one: a build may change its
+# generation defaults, and a splice that dropped the file would serve the
+# base's without a word
+OPTIONAL_METADATA = ("generation_config.json",)
 RETRIES = 5
 HUB = "huggingface.co"
 MASKED = "*" * 64     # what the hub returns instead of a digest, to anonymous readers of a gated file
@@ -122,13 +134,16 @@ OPENER = urllib.request.build_opener(HubOnlyAuth)
 
 
 def hub_tree(repo: str, revision: str) -> dict:
-    """path -> {sha256 (LFS) | git_sha1 (plain), size} for every file."""
+    """path -> {sha256 (LFS) | git_sha1 (plain), size} for every file. Sent
+    through the same opener as the byte ranges, so a redirect that leaves the
+    hub drops the token there too. A long listing comes in pages; the next
+    page's URL is read from the hub's own Link header, and is followed only
+    while it stays on the hub."""
     url = f"https://huggingface.co/api/models/{repo}/tree/{revision}?recursive=1"
     out = {}
-    cursor = ""
     while True:
-        req = urllib.request.Request(url + cursor, headers={**UA, **AUTH})
-        with urllib.request.urlopen(req, timeout=120) as r:
+        req = urllib.request.Request(url, headers={**UA, **AUTH})
+        with OPENER.open(req, timeout=120) as r:
             items = json.load(r)
             link = r.headers.get("Link", "") or ""
         for x in items:
@@ -146,7 +161,10 @@ def hub_tree(repo: str, revision: str) -> dict:
                 nxt = part.split("<", 1)[1].split(">", 1)[0]
         if not nxt:
             return out
-        url, cursor = nxt, ""
+        if urllib.parse.urlsplit(nxt).netloc != HUB:
+            die("the hub's next-page link for the file listing leaves the hub ("
+                f"{urllib.parse.urlsplit(nxt).netloc}) — not followed")
+        url = nxt
 
 
 def fetch_range(url: str, start: int, end: int) -> bytes:
@@ -205,6 +223,33 @@ def layout(header: dict) -> dict:
             for k, v in header.items() if k != "__metadata__"}
 
 
+def published_digest_ok(data: bytes, entry: dict):
+    """True or False when the build's listing carries a digest to check the
+    bytes against (a SHA-256 for a large file, a git id for a small one);
+    None when it carries neither."""
+    if entry["sha256"]:
+        return hashlib.sha256(data).hexdigest() == entry["sha256"]
+    if entry["git_sha1"]:
+        return git_blob_sha1(data) == entry["git_sha1"]
+    return None
+
+
+def check_metadata(base: Path, build_tree: dict, names: list) -> None:
+    """The cheap check, before the expensive work: every file the splice
+    copies must already be the build's own published file, or the run stops
+    here — with nothing rebuilt and no output directory."""
+    for f in names:
+        if f not in build_tree:
+            die(f"{f}: not found in the build's file list")
+        src = base / f
+        if not src.is_file():
+            die(f"the build publishes {f} and the base directory has no copy "
+                "of it — copy it from the build first (nothing was rebuilt)")
+        if published_digest_ok(src.read_bytes(), build_tree[f]) is False:
+            die(f"{f}: the base copy differs from the build's published file — "
+                "copy it from the build first (nothing was rebuilt)")
+
+
 # --------------------------------------------------------------------- the splice
 
 def splice_shard(base: Path, dest: Path, name: str, build_url: str,
@@ -236,7 +281,9 @@ def splice_shard(base: Path, dest: Path, name: str, build_url: str,
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         blobs = dict(zip(here, ex.map(grab, here)))
 
-    tmp = dest.with_suffix(dest.suffix + ".part")
+    # inside the destination and under the shard's own name, so the failure
+    # cleanup below (and a reader's eye) finds it
+    tmp = dest / (name + ".part")
     with open(base, "rb") as src, open(tmp, "wb") as out:
         out.write(new_head)
         src.seek(8 + hlen_b)
@@ -256,7 +303,9 @@ def splice_shard(base: Path, dest: Path, name: str, build_url: str,
 
 def main() -> None:
     global AUTH
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(
+        description="build an alternate-weights checkpoint from the base "
+                    "checkpoint plus ONLY the tensors the build edits")
     ap.add_argument("--base-dir", required=True,
                     help="the base checkpoint you already have")
     ap.add_argument("--manifest", required=True,
@@ -312,8 +361,10 @@ def main() -> None:
                 die(f"the {what}'s {n} has no published SHA-256 — it cannot be "
                     "verified; download the build instead")
 
-    check(build_tree, shards + list(METADATA), "build")
-    check(base_tree, [s for s in shards if s in base_tree] + list(METADATA), "base")
+    meta_files = list(METADATA) + [f for f in OPTIONAL_METADATA if f in build_tree]
+    check(build_tree, shards + meta_files, "build")
+    check(base_tree, [s for s in shards if s in base_tree] + list(METADATA)
+          + [f for f in OPTIONAL_METADATA if f in base_tree], "base")
     absent = [s for s in shards if s not in base_tree]
     if absent:
         die("the build has shards the base does not — different shard layouts "
@@ -323,6 +374,10 @@ def main() -> None:
     diff = [s for s in shards if s not in same]
     log(f"{len(diff)} shards differ from the base, {len(same)} are identical")
     only = [s for s in args.only_shards.split(",") if s] or None
+    if only:
+        meta_files = []      # a proof run rebuilds shards and copies nothing
+    else:
+        check_metadata(base, build_tree, meta_files)   # before anything is written
 
     dest.mkdir(parents=True, exist_ok=True)
     done = []
@@ -348,7 +403,8 @@ def main() -> None:
             Path(tmp).unlink(missing_ok=True)
             die(f"{name}: SHA-256 MISMATCH after the splice (got {got[:16]}…, "
                 f"publisher {want[:16]}…) — the tensor list does not fully "
-                "describe this build; nothing was trusted")
+                "describe this build, or the local base shard is damaged; "
+                "nothing was trusted")
         Path(tmp).rename(dest / name)
         log(f"  {name}: rebuilt + SHA-256 verified ({time.time() - t0:.0f} s)")
         done.append(name)
@@ -373,25 +429,15 @@ def main() -> None:
             if got != want:
                 die(f"{name}: the local base shard does not match the base "
                     f"checkpoint's published SHA-256 (got {got[:16]}…) — the "
-                    "base is damaged or a mixed revision; nothing was linked")
-        os.link(src, dst)
+                    "base is damaged or a mixed revision; nothing unverified "
+                    "was linked")
+        os.link(src.resolve(), dst)   # the file itself, should the shard be a symlink
     log(f"  hard-linked {len(same)} identical shards (0 bytes"
         + (", each hash-checked against the base's manifest)"
            if not args.skip_verify_base else ")"))
 
-    for f in METADATA:
-        data = (base / f).read_bytes()
-        meta = build_tree.get(f) or die(f"{f}: not found in the build's file list")
-        if meta["sha256"]:
-            ok_meta = hashlib.sha256(data).hexdigest() == meta["sha256"]
-        elif meta["git_sha1"]:
-            ok_meta = git_blob_sha1(data) == meta["git_sha1"]
-        else:
-            ok_meta = None
-        if ok_meta is False:
-            die(f"{f}: the base copy differs from the build's published file "
-                "— copy it from the build before serving")
-        if ok_meta is None:
+    for f in meta_files:
+        if published_digest_ok((base / f).read_bytes(), build_tree[f]) is None:
             log(f"  note: {f} has no published digest to check against "
                 "(copied from the base)")
         shutil.copy2(base / f, dest / f)
@@ -400,12 +446,18 @@ def main() -> None:
         "build": man["build"], "repo": repo, "revision": rev,
         "base_repo": base_repo, "base_revision": base_rev,
         "rebuilt_shards": done, "hard_linked_shards": len(same),
+        "metadata_files": meta_files,
+        "linked_shards_hash_checked": not args.skip_verify_base,
         "edited_tensors": sorted(edited),
         "verification": "every rebuilt shard SHA-256-matched the publisher's "
                         "published manifest before this file was written",
     }, indent=1) + "\n")
-    log(f"done: {dest} — {len(done)} rebuilt, {len(same)} hard-linked, "
-        "all verified against the publisher")
+    # the last line says what was done, no more: with --skip-verify-base the
+    # links were not hash-checked, and it says that
+    log(f"done: {dest} — {len(done)} rebuilt, each SHA-256-verified against the "
+        f"publisher; {len(same)} hard-linked, "
+        + ("each hash-checked against the base's manifest"
+           if not args.skip_verify_base else "NOT hash-checked (--skip-verify-base)"))
 
 
 if __name__ == "__main__":

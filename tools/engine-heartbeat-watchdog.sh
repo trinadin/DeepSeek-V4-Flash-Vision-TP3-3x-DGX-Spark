@@ -221,7 +221,7 @@ do_wedge_recover() {
     for _pid in $(pgrep -f "VLLM::|vllm.entrypoints" 2>/dev/null | head -6); do
       timeout 6 sudo -n $HOME/.local/bin/py-spy dump --pid "$_pid"           > "$B/pid$_pid.txt" 2>&1 || true
     done
-    : # (no state-file copy here: the state var names differ between units)
+    : # (no state-file copy here: its content is unit-specific and adds nothing to the capture)
     docker logs --timestamps --tail 60 "$CONTAINER" > "$B/container-tail.log" 2>&1 || true
     # worker ranks too: a TP3 wedge can freeze a WORKER first.
     # FIX: the remote command MUST be single-quoted — the old
@@ -274,6 +274,12 @@ do_wedge_recover() {
 
 recover_count=0
 dormant=0
+# Polls spent with the engine container absent. The idle note is written on
+# entering idle and once every 40 polls after (20 min at the default poll),
+# not every poll: a line per poll would be a journal line per poll for as
+# long as the watchdog sits idle. The state file is the liveness tick and is
+# still rewritten every poll.
+idle_polls=0
 while true; do
   sleep "$POLL"
   status=$(docker inspect "$CONTAINER" --format '{{.State.Status}} started={{.State.StartedAt}}' 2>/dev/null) || status=""
@@ -282,9 +288,13 @@ while true; do
     # foreign) state. Never fire, never probe, never auto-boot from
     # cold — just keep the liveness tick moving.
     echo "$(date '+%F %T') IDLE (engine container not running)" > "$STATE"
-    poll "engine container absent/not running — idle, not acting"
+    idle_polls=$((idle_polls + 1))
+    if [ "$idle_polls" -eq 1 ] || [ $((idle_polls % 40)) -eq 0 ]; then
+      poll "engine container absent/not running — idle, not acting (idle $((idle_polls * POLL / 60)) min; this note on entry and every $((40 * POLL / 60)) min)"
+    fi
     continue
   fi
+  idle_polls=0
   started_epoch=$(date -d "${status##*started=}" +%s 2>/dev/null) || { poll "running but unparseable StartedAt ($status)"; continue; }
   now_epoch=$(date +%s)
   up_for=$((now_epoch - started_epoch))
