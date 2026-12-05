@@ -308,8 +308,11 @@ headroom deliberately; every gmu step in the FIXLOG records what it buys.
 
 Contexts beyond ~950K exercised (1M is configured and pool-proven);
 multi-hour sustained soaks; TP sizes other than 3; re-quants of the
-checkpoint; the official-vs-derivative refusal delta on any build but
-the one probed here (re-run the refusal/sanity probe on your weights);
+checkpoint; the official release itself, served on this stack — the
+served numbers and the probes here were all taken on one abliteration
+derivative of it, so its own behavior here, and the refusal delta
+against it, are unmeasured (re-run the refusal/sanity probe on
+whichever weights you serve);
 non-English OCR-class vision workloads beyond the synthetic color
 fences.
 
@@ -672,7 +675,7 @@ above, at its dual-Spark default.
 | Component | Pin |
 |---|---|
 | Runtime image | `ghcr.io/anemll/dspark-vllm-gx10` @ `sha256:a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8` (the v0.1.1 release line — the only public image of this line with a working multimodal class for this family; re-pin ⇒ re-validate the patches) |
-| Checkpoint | any Vision-Exp packaging; validated with the official repo @ `86f746b36186` (and an abliteration derivative of it — see above) |
+| Checkpoint | any Vision-Exp packaging; the quick start stages the official repo @ `86f746b36186`, and the validation ran on an abliteration derivative of it — not on the official release itself (see above) |
 | TP=3 pad | the localaiguyy kit (MIT), applied by the checkout at `TP_SIZE=3` |
 | Boot machinery | the [MiaAI-Lab 2-Spark DSpark recipe checkout](https://github.com/MiaAI-Lab/DeepSeek-v4-Flash-DSpark-2x-DGX-Spark) @ `97e8733238f8` (compose/launcher + env shape; stage it on all three boxes — Quick start step 2, and pin whatever rev you validate against) |
 | SP prefill | this repo's `patches/apply_sp_prefill.py`, stage 3, chained after the pad kit |
