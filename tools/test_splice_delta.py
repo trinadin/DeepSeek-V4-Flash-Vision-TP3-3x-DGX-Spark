@@ -186,7 +186,7 @@ def main() -> int:
                     judge("3", fails_closed, f"incomplete tensor list: exit {code}, "
                           f"{len(leftover)} file(s) left behind (fails closed)")
 
-                # case 16 (once): a write that fails midway — a full disk, say
+                # case 16 (under both header variants): a write that fails midway — a full disk, say
                 # — must leave no partial shard behind, anywhere
                 real_open = open
 
@@ -227,7 +227,7 @@ def main() -> int:
                 judge("16", clean, "a write that fails midway: "
                       f"exit {code}, {len(partials)} partial file(s) left anywhere")
 
-                # case 17 (once): a build whose tensor layout is not the
+                # case 17 (under both header variants): a build whose tensor layout is not the
                 # base's — one tensor renamed here — cannot be spliced
                 renamed = d / "renamed.safetensors"
                 write_safetensors(renamed, {"a": t_a2, "b": t_b2, "renamed": t_c}, False)
